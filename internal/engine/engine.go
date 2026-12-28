@@ -512,8 +512,9 @@ func (e *Engine) ensureStatic(ctx context.Context) error {
 	return nil
 }
 
-// refreshStatic re-downloads the static feeds (conditional GET) and reloads when they changed.
-func (e *Engine) refreshStatic(ctx context.Context) {
+// refreshStatic re-downloads the static feeds (conditional GET) and reloads when they changed. It reports whether
+// every feed was confirmed current.
+func (e *Engine) refreshStatic(ctx context.Context) bool {
 	changed := false
 	var errs []error
 	for path, dest := range map[string]string{tfnsw.CompleteGTFS: e.paths.Complete, tfnsw.TrainsGTFS: e.paths.Trains} {
@@ -547,13 +548,36 @@ func (e *Engine) refreshStatic(ctx context.Context) {
 		e.LoadShapes()
 		e.BuildCatalog(ctx)
 	}
+	return len(errs) == 0
+}
+
+// refreshRetry is how long to wait after a failed timetable refresh.
+const refreshRetry = time.Hour
+
+// refreshSchedule says when the daily refresh is due: once a day from the configured hour, and again every
+// refreshRetry after one that failed.
+type refreshSchedule struct {
+	done    time.Time // the day it last succeeded
+	retryAt time.Time
+}
+
+func (r *refreshSchedule) due(now, today time.Time, hour int) bool {
+	return !today.Equal(r.done) && now.Hour() >= hour && !now.Before(r.retryAt)
+}
+
+func (r *refreshSchedule) ran(now, today time.Time, ok bool) {
+	if ok {
+		r.done = today
+	} else {
+		r.retryAt = now.Add(refreshRetry)
+	}
 }
 
 // staticLoop refreshes the timetable daily and rolls over to the new service day after midnight.
 func (e *Engine) staticLoop(ctx context.Context) {
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
-	lastRefresh := e.LocalDate(e.now())
+	refresh := refreshSchedule{done: e.LocalDate(e.now())}
 	for {
 		select {
 		case <-ctx.Done():
@@ -570,9 +594,9 @@ func (e *Engine) staticLoop(ctx context.Context) {
 					go e.guard("route shapes", e.LoadShapes)
 				}
 			}
-			if today := e.LocalDate(now); !today.Equal(lastRefresh) && now.Hour() >= e.cfg.Server.StaticRefreshH {
-				lastRefresh = today
-				e.refreshStatic(ctx)
+			if today := e.LocalDate(now); refresh.due(now, today, e.cfg.Server.StaticRefreshH) {
+				refresh.ran(now, today, false) // until it's back: a panic mustn't have it tried every minute
+				refresh.ran(now, today, e.refreshStatic(ctx))
 			}
 		})
 	}
