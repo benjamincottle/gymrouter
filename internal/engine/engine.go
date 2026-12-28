@@ -3,6 +3,7 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -43,6 +44,7 @@ const (
 	maxRealtimeAge   = 3 * time.Minute // older predictions are ignored
 	maxCachedDays    = 3
 	pollTick         = 2 * time.Second
+	feedTimeout      = 20 * time.Second
 )
 
 // Snapshot is an immutable routable view of one service day.
@@ -85,9 +87,19 @@ type feedState struct {
 	vehiclesAt time.Time
 	trips      []realtime.TripUpdate
 	vehicles   []realtime.Vehicle
-	lastErr    string
-	errAt      time.Time
+	// Each endpoint fails and backs off on its own, so one that's down doesn't stop the others being fetched.
+	tripsFail    failure
+	vehiclesFail failure
 }
+
+// failure is an endpoint's last error, cleared when it next answers.
+type failure struct {
+	err     string
+	retryAt time.Time
+}
+
+// lastErr is the feed's error, if either endpoint is failing.
+func (fs *feedState) lastErr() string { return cmp.Or(fs.tripsFail.err, fs.vehiclesFail.err) }
 
 // Engine is safe for concurrent use.
 type Engine struct {
@@ -138,7 +150,7 @@ type Engine struct {
 	feeds        []*feedState
 	budgetDay    string
 	budgetUsed   int
-	backoffUntil time.Time
+	backoffUntil time.Time // TfNSW refused a request for quota: ask it nothing until then
 	staticAt     time.Time
 	staticErr    string
 	missing      []lines.Key
@@ -604,28 +616,20 @@ func (e *Engine) PollOnce(ctx context.Context) {
 	feeds := append([]*feedState(nil), e.feeds...)
 	e.rtMu.Unlock()
 	for _, fs := range feeds {
-		if now.Sub(fs.tripsAt) >= e.cfg.Realtime.TripUpdatesEvery.Duration && e.allowRequest() {
-			if b, err := e.get(ctx, fs, fs.feed.TripUpdates); err == nil {
-				if f, err := realtime.Decode(b); err != nil {
-					e.feedError(fs, err)
-				} else {
-					e.rtMu.Lock()
-					fs.trips, fs.tripsAt = f.Trips, now
-					e.rtMu.Unlock()
-					tripsChanged = true
-				}
+		if now.Sub(fs.tripsAt) >= e.cfg.Realtime.TripUpdatesEvery.Duration && e.allowRequest(&fs.tripsFail) {
+			if f, ok := e.get(ctx, fs, fs.feed.TripUpdates, &fs.tripsFail); ok {
+				e.rtMu.Lock()
+				fs.trips, fs.tripsAt = f.Trips, now
+				e.rtMu.Unlock()
+				tripsChanged = true
 			}
 		}
-		if now.Sub(fs.vehiclesAt) >= e.cfg.Realtime.VehiclesEvery.Duration && e.allowRequest() {
-			if b, err := e.get(ctx, fs, fs.feed.VehiclePos); err == nil {
-				if f, err := realtime.Decode(b); err != nil {
-					e.feedError(fs, err)
-				} else {
-					e.rtMu.Lock()
-					fs.vehicles, fs.vehiclesAt = f.Vehicles, now
-					e.rtMu.Unlock()
-					vehiclesChanged = true
-				}
+		if now.Sub(fs.vehiclesAt) >= e.cfg.Realtime.VehiclesEvery.Duration && e.allowRequest(&fs.vehiclesFail) {
+			if f, ok := e.get(ctx, fs, fs.feed.VehiclePos, &fs.vehiclesFail); ok {
+				e.rtMu.Lock()
+				fs.vehicles, fs.vehiclesAt = f.Vehicles, now
+				e.rtMu.Unlock()
+				vehiclesChanged = true
 			}
 		}
 	}
@@ -637,39 +641,37 @@ func (e *Engine) PollOnce(ctx context.Context) {
 	}
 }
 
-func (e *Engine) get(ctx context.Context, fs *feedState, path string) ([]byte, error) {
+// get fetches and decodes one of fs's endpoints, recording the outcome in fail.
+func (e *Engine) get(ctx context.Context, fs *feedState, path string, fail *failure) (*realtime.Feed, bool) {
 	e.countRequest()
+	// Feeds are fetched one after another: a hanging one mustn't hold up the rest until their data is too old.
+	ctx, cancel := context.WithTimeout(ctx, feedTimeout)
+	defer cancel()
+	var f *realtime.Feed
 	b, err := e.fetch.Get(ctx, path, maxRealtimeBytes)
-	if err != nil {
-		e.feedError(fs, err)
-		e.rtMu.Lock()
-		backoff := errorBackoff
-		if errors.Is(err, tfnsw.ErrLimited) {
-			backoff = limitedBackoff
-		}
-		e.backoffUntil = e.now().Add(backoff)
-		e.rtMu.Unlock()
-		return nil, err
+	if err == nil {
+		f, err = realtime.Decode(b)
 	}
 	e.rtMu.Lock()
-	fs.lastErr = ""
-	e.rtMu.Unlock()
-	return b, nil
+	defer e.rtMu.Unlock()
+	if err != nil {
+		e.log.Warn("realtime feed error", "feed", fs.feed.Name, "err", err)
+		*fail = failure{err: err.Error(), retryAt: e.now().Add(errorBackoff)}
+		if errors.Is(err, tfnsw.ErrLimited) {
+			e.backoffUntil = e.now().Add(limitedBackoff)
+		}
+		return nil, false
+	}
+	*fail = failure{}
+	return f, true
 }
 
-func (e *Engine) feedError(fs *feedState, err error) {
-	e.log.Warn("realtime feed error", "feed", fs.feed.Name, "err", err)
-	e.rtMu.Lock()
-	fs.lastErr, fs.errAt = err.Error(), e.now()
-	e.rtMu.Unlock()
-}
-
-// allowRequest enforces backoff and the daily upstream budget.
-func (e *Engine) allowRequest() bool {
+// allowRequest enforces the endpoint's own backoff, the one for quota and the daily upstream budget.
+func (e *Engine) allowRequest(fail *failure) bool {
 	e.rtMu.Lock()
 	defer e.rtMu.Unlock()
 	now := e.now()
-	if now.Before(e.backoffUntil) {
+	if now.Before(e.backoffUntil) || now.Before(fail.retryAt) {
 		return false
 	}
 	if day := e.LocalDate(now).Format("2006-01-02"); day != e.budgetDay {
@@ -696,8 +698,11 @@ func (e *Engine) applyRealtime() {
 	e.rtMu.Lock()
 	var updates []realtime.TripUpdate
 	var oldest time.Time
+	// The snapshot expires with its oldest feed, so leave out one that would expire before the next update: its mode
+	// goes back to the timetable and the others stay live.
+	usable := max(maxRealtimeAge-e.cfg.Realtime.TripUpdatesEvery.Duration-errorBackoff, maxRealtimeAge/2)
 	for _, fs := range e.feeds {
-		if fs.tripsAt.IsZero() {
+		if fs.tripsAt.IsZero() || e.now().Sub(fs.tripsAt) > usable {
 			continue
 		}
 		updates = append(updates, fs.trips...)
@@ -765,7 +770,7 @@ func (e *Engine) Geocode(ctx context.Context, q string) ([]tfnsw.Place, error) {
 	}
 	e.lastGeocode = now
 	e.rtMu.Unlock()
-	if !e.allowRequest() {
+	if !e.allowRequest(&failure{}) {
 		return nil, ErrBusy
 	}
 	e.countRequest()
@@ -953,9 +958,9 @@ func (e *Engine) Health() Health {
 	}
 	liveFailing := false
 	for _, fs := range e.feeds {
-		h.Feeds = append(h.Feeds, FeedHealth{Name: fs.feed.Name, TripsAgeS: age(fs.tripsAt), VehiclesAgeS: age(fs.vehiclesAt), Error: fs.lastErr})
+		h.Feeds = append(h.Feeds, FeedHealth{Name: fs.feed.Name, TripsAgeS: age(fs.tripsAt), VehiclesAgeS: age(fs.vehiclesAt), Error: fs.lastErr()})
 		// A failed poll matters once the feed's data is too old to use; one blip before the next good poll doesn't.
-		liveFailing = liveFailing || fs.lastErr != "" && (fs.tripsAt.IsZero() || now.Sub(fs.tripsAt) > maxRealtimeAge)
+		liveFailing = liveFailing || fs.tripsFail.err != "" && (fs.tripsAt.IsZero() || now.Sub(fs.tripsAt) > maxRealtimeAge)
 	}
 	h.OK = s != nil && h.StaticAgeS < 3*24*3600
 	h.State, h.Issues = verdict(h, s != nil, liveFailing && h.PollingActive)
