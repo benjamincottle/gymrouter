@@ -50,7 +50,8 @@ type Fetcher struct {
 	dir       string
 	Calls     []string
 	Downloads int
-	Err       error // returned by Get when set
+	Err       error            // returned by Get when set
+	Failing   map[string]error // returned by Get for paths containing the key
 }
 
 // Get returns the fixture file for a realtime feed path.
@@ -58,6 +59,11 @@ func (f *Fetcher) Get(_ context.Context, path string, _ int64) ([]byte, error) {
 	f.mu.Lock()
 	f.Calls = append(f.Calls, path)
 	err := f.Err
+	for sub, e := range f.Failing {
+		if err == nil && strings.Contains(path, sub) {
+			err = e
+		}
+	}
 	f.mu.Unlock()
 	if err != nil {
 		return nil, err

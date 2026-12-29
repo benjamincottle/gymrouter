@@ -136,6 +136,50 @@ func TestRateLimitBacksOff(t *testing.T) {
 	}
 }
 
+// poll runs the polling loop's turns for d, as pollLoop would.
+func poll(env *enginetest.Env, d time.Duration) {
+	for end := env.Clock.Now().Add(d); env.Clock.Now().Before(end); env.Clock.Advance(2 * time.Second) {
+		env.Engine.PollOnce(ctx)
+	}
+}
+
+func TestOneFailingFeedLeavesTheOthersLive(t *testing.T) {
+	for _, c := range []struct{ name, failing string }{
+		{"trip updates", "/realtime/sydneytrains"},
+		{"vehicles", "/vehiclepos/sydneytrains"},
+		{"both", "/sydneytrains"},
+	} {
+		for _, later := range []bool{false, true} { // failing from the start, or after working for a while
+			t.Run(fmt.Sprintf("%s later=%v", c.name, later), func(t *testing.T) {
+				env := enginetest.New(t, "", nil)
+				if later {
+					poll(env, time.Minute)
+				}
+				env.Fetcher.Failing = map[string]error{c.failing: errors.New("HTTP 500")}
+				env.Fetcher.Calls = nil
+				poll(env, 10*time.Minute)
+
+				s, err := env.Engine.SnapshotFor(env.Clock.Now())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !s.Realtime || env.Clock.Now().Sub(s.RealtimeAt) > 2*time.Minute {
+					t.Errorf("the working feeds' predictions are not in use: realtime=%v at %v", s.Realtime, s.RealtimeAt)
+				}
+				if len(env.Engine.Vehicles(lines.MustSet("metro M1"))) == 0 {
+					t.Error("no metro vehicles")
+				}
+				if n := env.Fetcher.FeedCalls(c.failing); n > 2*22 {
+					t.Errorf("the failing feed was asked %d times in 10 minutes", n)
+				}
+				if h := env.Engine.Health(); h.Feeds[0].Error == "" || h.Feeds[1].Error != "" {
+					t.Errorf("health should name the failing feed only: %+v", h.Feeds)
+				}
+			})
+		}
+	}
+}
+
 func TestDailyBudgetIsAHardCap(t *testing.T) {
 	env := enginetest.New(t, "[realtime]\ndaily_budget = 4\n", nil)
 	for i := 0; i < 5; i++ {
