@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/benjamincottle/gymrouter/internal/lines"
 )
@@ -80,6 +81,13 @@ func TestDownloadConditionalAndAtomic(t *testing.T) {
 			_, _ = w.Write([]byte("<html>not a zip</html>"))
 			return
 		}
+		if r.URL.Path == "/slow" {
+			_, _ = w.Write(zipBytes.Bytes()[:10])
+			w.(http.Flusher).Flush()
+			time.Sleep(200 * time.Millisecond)
+			_, _ = w.Write(zipBytes.Bytes()[10:])
+			return
+		}
 		if r.Header.Get("If-None-Match") == `"v1"` {
 			w.WriteHeader(http.StatusNotModified)
 			return
@@ -99,6 +107,12 @@ func TestDownloadConditionalAndAtomic(t *testing.T) {
 	}
 	if changed, err := c.Download(ctx, "/feed", dest, 1<<20); err != nil || changed || served != 1 {
 		t.Fatalf("second download should be not-modified: %v %v served=%d", changed, err, served)
+	}
+	// A download may take far longer than an ordinary request.
+	c.HTTP.Timeout = 50 * time.Millisecond
+	slow := filepath.Join(t.TempDir(), "slow.zip")
+	if changed, err := c.Download(ctx, "/slow", slow, 1<<20); err != nil || !changed {
+		t.Fatalf("slow download: %v %v", changed, err)
 	}
 	// A bad response must not replace the good file.
 	if _, err := c.Download(ctx, "/broken", dest, 1<<20); err == nil {

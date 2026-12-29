@@ -19,6 +19,10 @@ import (
 	"github.com/benjamincottle/gymrouter/internal/lines"
 )
 
+// downloadTimeout bounds a whole timetable download. The complete timetable is about 300 MB, which the client's own
+// timeout only allows on a connection faster than about 40 Mbit/s.
+const downloadTimeout = 30 * time.Minute
+
 // BaseURL is the TfNSW Open Data API gateway.
 const BaseURL = "https://api.transport.nsw.gov.au"
 
@@ -121,7 +125,9 @@ func (c *Client) Download(ctx context.Context, path, dest string, maxBytes int64
 			req.Header.Set("If-None-Match", strings.TrimSpace(string(etag)))
 		}
 	}
-	resp, err := c.HTTP.Do(req)
+	slow := *c.HTTP
+	slow.Timeout = downloadTimeout
+	resp, err := slow.Do(req)
 	if err != nil {
 		return false, err
 	}
